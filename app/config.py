@@ -10,13 +10,12 @@ load_dotenv()
 
 @dataclass
 class Settings:
-    chunk_size: int = 500
-    chunk_overlap: int = 50
+    """Application settings loaded from environment variables."""
     embedding_model: str = os.getenv(
-        "EMBEDDING_MODEL", "sentence-transformers/all-MiniLM-L6-v2"
+        "EMBEDDING_MODEL", "nvidia/nemotron-3-embed-1b:free"
     )
-    llm_model: str = os.getenv("LLM_MODEL", "gpt-4")
-    groq_api_key: str = os.getenv("GROQ_API_KEY", "")
+    llm_model: str = os.getenv("LLM_MODEL", "openai/gpt-oss-120b")
+    groq_api_key: str = os.getenv("GROQ_API_KEY")
 
 
 settings = Settings()

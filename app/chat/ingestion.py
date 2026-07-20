@@ -1,39 +1,28 @@
-
 import uuid
-from functools import lru_cache
-from pathlib import Path
-from typing import List, TypedDict
+from typing import List, Optional, TypedDict
 
-from langchain_core.documents import Document
-from langchain_community.document_loaders import (
-    Docx2txtLoader,
-    PyMuPDFLoader,
-    TextLoader,
-)
-from langchain_huggingface import HuggingFaceEmbeddings
-from langchain_text_splitters import RecursiveCharacterTextSplitter
-
-from app.config import settings
+from langchain_docling import DoclingLoader
+from langchain_docling.loader import ExportType
 
 
+class Chunk(TypedDict):
+    chunk_id: str
+    text: str
+    source: str
+    page: Optional[int]
 
-LOADER_MAP = {
-    ".pdf": PyMuPDFLoader,
-    ".docx": Docx2txtLoader,
-    ".txt": TextLoader,
-}
 
+def load_and_chunk_document(file_path: str):
+    """Loads and chunks a document using Docling.
 
-def load_document(file_path: str) -> List[Document]:
-    """Loads a file into a list of LangChain Documents. Each Document carries
-    page_content plus metadata (e.g. `page` for PDFs, `source` for all types).
+    Docling parses PDF/DOCX/PPTX/HTML natively, preserving layout and table
+    structure, and DOC_CHUNKS mode returns pre-chunked LangChain Documents
+    (each chunk carries provenance metadata like page number).
     """
-    ext = Path(file_path).suffix.lower()
-    loader_cls = LOADER_MAP.get(ext)
-    if loader_cls is None:
-        raise ValueError(f"Unsupported file type: {ext}")
-
-    loader = loader_cls(file_path)
+    loader = DoclingLoader(
+        file_path=file_path,
+        export_type=ExportType.DOC_CHUNKS,
+    )
     docs = loader.load()
 
     if not docs or not any(d.page_content.strip() for d in docs):
@@ -42,46 +31,39 @@ def load_document(file_path: str) -> List[Document]:
     return docs
 
 
- #Chunking
+def _extract_page(doc) -> Optional[int]:
+    """Pull the first page number out of Docling's dl_meta provenance, if present."""
+    dl_meta = doc.metadata.get("dl_meta", {})
+    doc_items = dl_meta.get("doc_items", [])
+    for item in doc_items:
+        prov = item.get("prov", [])
+        if prov:
+            return prov[0].get("page_no")
+    return None
 
-class Chunk(TypedDict):
-    chunk_id: str
-    text: str
-    source: str
-    page: int | None
 
-
-def chunk_documents(docs: List[Document], source_name: str) -> List[Chunk]:
-    splitter = RecursiveCharacterTextSplitter(
-        chunk_size=settings.chunk_size,
-        chunk_overlap=settings.chunk_overlap,
-    )
-    split_docs = splitter.split_documents(docs)
-
+def chunk_documents(docs, source_name: str) -> List[Chunk]:
     chunks: List[Chunk] = []
-    for d in split_docs:
+    for d in docs:
         text = d.page_content.strip()
         if not text:
             continue
-        
-        page = d.metadata.get("page")
-        page = page + 1 if isinstance(page, int) else None
 
         chunks.append(
             Chunk(
                 chunk_id=str(uuid.uuid4()),
                 text=text,
                 source=source_name,
-                page=page,
+                page=_extract_page(d),
             )
         )
     return chunks
 
 
-
 # ---------- Full ingestion entrypoint ----------
 
 def ingest_file(file_path: str, source_name: str) -> List[Chunk]:
-    """Loads, chunks, and returns chunks ready for embedding + indexing."""
-    docs = load_document(file_path)
+    """Loads, chunks (via Docling), and returns chunks ready for embedding + indexing."""
+    docs = load_and_chunk_document(file_path)
     return chunk_documents(docs, source_name=source_name)
+

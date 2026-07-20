@@ -27,3 +27,5 @@ ragas==0.4.3
 datasets==5.0.0
 
 python-dotenv==1.2.2
+huggingface-hub==0.33.4
+langchain-docling
