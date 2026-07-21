@@ -1,40 +1,114 @@
 import os
-import requests
+import sys
+import tempfile
+from pathlib import Path
 from dotenv import load_dotenv
-from config import Settings
 
 load_dotenv()
 
-OPENROUTER_API_KEY = os.getenv("OPENROUTER_API_KEY")
+import streamlit as st
 
-if not OPENROUTER_API_KEY:
-    raise RuntimeError("OPENROUTER_API_KEY is not set")
 
-settings = Settings()
+PROJECT_ROOT = str(Path(__file__).resolve().parent.parent)
+if PROJECT_ROOT not in sys.path:
+    sys.path.insert(0, PROJECT_ROOT)
 
-def embed_chunks(chunks: list[dict], model: str = settings.embedding_model) -> list[list[float]]:
-    """
-    Convert a list of chunk dicts into embeddings using OpenRouter.
-    Each chunk should contain text under chunk['text'].
-    """
-    texts = [chunk["text"] for chunk in chunks]
-    if not texts:
-        return []
+st.set_page_config(page_title="Prod RAG", page_icon="🤖", layout="wide")
+st.title("Prod RAG")
+st.caption("Upload a document, then ask questions about it.")
 
-    url = "https://openrouter.ai/api/v1/embeddings"
-    headers = {
-        "Authorization": f"Bearer {OPENROUTER_API_KEY}",
-        "Content-Type": "application/json",
-    }
-    payload = {
-        "model": model,
-        "input": texts,
-        "encoding_format": "float",
-    }
+if "chat_history" not in st.session_state:
+    st.session_state.chat_history = []
 
-    response = requests.post(url, headers=headers, json=payload)
-    response.raise_for_status()
+with st.sidebar:
+    st.header("Settings")
+    index_name = st.text_input("Pinecone index name", value="prod-rag-index")
+    top_k = st.slider("Top relevant chunks", min_value=1, max_value=10, value=5)
+    
 
-    data = response.json()
-    embeddings = [item["embedding"] for item in data["data"]]
-    return embeddings
+# ---------- Upload & index ----------
+
+uploaded_files = st.file_uploader(
+    "Upload documents",
+    type=["pdf", "docx", "txt", "md", "html"],
+    accept_multiple_files=True,
+)
+
+if uploaded_files:
+    file_names = ", ".join(uploaded_file.name for uploaded_file in uploaded_files)
+    st.info(f"Selected files: {file_names}")
+
+if st.button("Submit Documents", type="primary", disabled=not uploaded_files):
+    from app.chat.pipeline import ingest_and_index_document
+
+    indexed_names = []
+    for uploaded_file in uploaded_files:
+        file_bytes = uploaded_file.read()
+        if not file_bytes:
+            st.error(f"Uploaded file '{uploaded_file.name}' appears to be empty or could not be read.")
+            continue
+
+        with tempfile.NamedTemporaryFile(
+            mode="wb",
+            delete=False,
+            suffix=os.path.splitext(uploaded_file.name)[1] or ".txt",
+        ) as tmp:
+            tmp.write(file_bytes)
+            temp_path = tmp.name
+
+        try:
+            with st.spinner(
+                f"Parsing and indexing '{uploaded_file.name}'. This can take a moment since embeddings are generated remotely..."
+            ):
+                ingest_and_index_document(
+                    file_path=temp_path,
+                    source_name=uploaded_file.name,
+                    index_name=index_name,
+                )
+            indexed_names.append(uploaded_file.name)
+        except Exception as e:
+            st.error(f"Failed to index '{uploaded_file.name}': {e}")
+        finally:
+            if os.path.exists(temp_path):
+                os.remove(temp_path)
+
+    if indexed_names:
+        st.session_state.chat_history = []
+        st.success(f"Indexed files: {', '.join(indexed_names)}")
+
+st.divider()
+st.subheader("Chat with your document")
+
+# ---------- Chat history ----------
+
+for turn in st.session_state.chat_history:
+    with st.chat_message(turn["role"]):
+        st.markdown(turn["text"])
+
+# ---------- New question ----------
+
+user_question = st.chat_input("Ask something about your document...")
+
+if user_question:
+    from app.chat.pipeline import answer_query
+
+    with st.chat_message("user"):
+        st.markdown(user_question)
+
+    with st.chat_message("assistant"):
+        with st.spinner("Retrieving context and generating an answer..."):
+            try:
+                result = answer_query(
+                    index_name=index_name,
+                    query=user_question,
+                    top_k=top_k,
+                    chat_history=st.session_state.chat_history,
+                )
+                answer = result.get("answer", "")
+            except Exception as e:
+                answer = f"Something went wrong: {e}"
+
+        st.markdown(answer)
+
+    st.session_state.chat_history.append({"role": "user", "text": user_question})
+    st.session_state.chat_history.append({"role": "assistant", "text": answer})
