@@ -7,28 +7,24 @@ from typing import Any, Dict, List, Optional, TypedDict
 
 from dotenv import load_dotenv
 load_dotenv()
+
 from langchain_groq import ChatGroq
 from langgraph.graph import END, StateGraph
-from langsmith import traceable
 from app.chat.embeddings import embed_chunks
 from app.chat.generator import generate_answer
 from app.chat.ingestion import ingest_file
 from app.chat.tools import search_web
 from app.chat.vector_store import get_index_stats, get_pinecone_index, store_chunks
-
 from config import Settings
 
 settings = Settings()
-
-
 
 GROQ_API_KEY = os.getenv("GROQ_API_KEY")
 if not GROQ_API_KEY:
     raise RuntimeError("GROQ_API_KEY is not set")
 
-
 CACHE_PATH = Path(__file__).resolve().parent.parent / ".indexed_documents.json"
-MAX_RETRIES = 3
+MAX_RETRIES = 2
 
 
 # ---------------------------------------------------------------------------
@@ -43,10 +39,8 @@ def _load_index_cache() -> Dict[str, Any]:
     except Exception:
         return {}
 
-
 def _save_index_cache(cache: Dict[str, Any]) -> None:
     CACHE_PATH.write_text(json.dumps(cache, indent=2), encoding="utf-8")
-
 
 def compute_file_hash(file_path: str) -> str:
     hash_obj = hashlib.sha256()
@@ -55,15 +49,12 @@ def compute_file_hash(file_path: str) -> str:
             hash_obj.update(chunk)
     return hash_obj.hexdigest()
 
-
 def _get_cached_documents(index_name: str) -> Dict[str, Any]:
     cache = _load_index_cache()
     return cache.get(index_name, {})
 
-
 def is_document_indexed(index_name: str, doc_hash: str) -> bool:
     return doc_hash in _get_cached_documents(index_name)
-
 
 def mark_document_indexed(index_name: str, doc_hash: str, metadata: Dict[str, Any]) -> None:
     cache = _load_index_cache()
@@ -71,14 +62,12 @@ def mark_document_indexed(index_name: str, doc_hash: str, metadata: Dict[str, An
     index_cache[doc_hash] = metadata
     _save_index_cache(cache)
 
-
 def ingest_and_index_document(
     file_path: str,
     source_name: str,
     index_name: str,
     batch_size: int = 96,
 ) -> Dict[str, Any]:
-    """Ingest a document, chunk it, embed it, and upsert it into Pinecone."""
     doc_hash = compute_file_hash(file_path)
     if is_document_indexed(index_name, doc_hash):
         cached = _get_cached_documents(index_name)[doc_hash]
@@ -105,11 +94,10 @@ def ingest_and_index_document(
 
 
 # ---------------------------------------------------------------------------
-# Retrieval
+# Retrieval & Formatting
 # ---------------------------------------------------------------------------
 
 def retrieve_relevant_chunks(index_name: str, query: str, top_k: int = 5) -> List[Dict[str, Any]]:
-    """Embed a query, retrieve the most relevant chunks from Pinecone, and return them."""
     if not query.strip():
         raise ValueError("query must not be empty")
 
@@ -133,19 +121,13 @@ def retrieve_relevant_chunks(index_name: str, query: str, top_k: int = 5) -> Lis
             score = getattr(match, "score", None)
             metadata = getattr(match, "metadata", {}) or {}
 
-        if isinstance(metadata, dict):
-            text = metadata.get("text", "")
-            source = metadata.get("source", "")
-        else:
-            text = ""
-            source = ""
-
+        metadata = metadata or {}
         retrieved_chunks.append(
             {
                 "id": match_id,
                 "score": score,
-                "text": text,
-                "source": source,
+                "text": metadata.get("text", ""),
+                "source": metadata.get("source", ""),
             }
         )
 
@@ -153,19 +135,16 @@ def retrieve_relevant_chunks(index_name: str, query: str, top_k: int = 5) -> Lis
 
 
 def _extract_matches(response: Any) -> List[Any]:
-    """Normalize Pinecone query responses to a list of match objects."""
     if isinstance(response, dict):
         return response.get("matches", [])
-
     if hasattr(response, "to_dict"):
         payload = response.to_dict()
         if isinstance(payload, dict):
             return payload.get("matches", [])
-
     return getattr(response, "matches", [])
 
 
-def _format_chat_history(chat_history: List[Dict[str, Any]] | None) -> str:
+def _format_chat_history(chat_history: Optional[List[Dict[str, Any]]]) -> str:
     if not chat_history:
         return "No prior conversation."
 
@@ -177,7 +156,6 @@ def _format_chat_history(chat_history: List[Dict[str, Any]] | None) -> str:
             lines.append(f"{role}: {text}")
 
     return "\n".join(lines) if lines else "No prior conversation."
-
 
 
 def get_index_summary(index_name: str) -> Dict[str, Any]:
@@ -194,16 +172,14 @@ def get_index_summary(index_name: str) -> Dict[str, Any]:
 
 
 # ---------------------------------------------------------------------------
-# Agentic pipeline (LangGraph)
+# Agentic Pipeline (LangGraph)
 # ---------------------------------------------------------------------------
 
 def _call_llm(system_prompt: str, user_prompt: str, model: str = settings.llm_model) -> str:
     llm = ChatGroq(groq_api_key=GROQ_API_KEY, model_name=model)
     for attempt in range(3):
         try:
-            response = llm.invoke(
-                [("system", system_prompt), ("human", user_prompt)]
-            )
+            response = llm.invoke([("system", system_prompt), ("human", user_prompt)])
             return response.content.strip()
         except Exception:
             if attempt < 2:
@@ -214,8 +190,8 @@ def _call_llm(system_prompt: str, user_prompt: str, model: str = settings.llm_mo
 
 
 class AgentState(TypedDict):
-    query: str               # current query (may get rewritten by transform_query)
-    original_query: str      # the user's actual question, for final generation/grading
+    query: str
+    original_query: str
     index_name: str
     top_k: int
     chat_history: Optional[List[Dict[str, Any]]]
@@ -224,38 +200,117 @@ class AgentState(TypedDict):
     generation: str
     grade_retries: int
     generation_retries: int
+    fallback_reason: Optional[str]
+
+
+# SHort term Memory
+
+# Query contextualization (history-aware query rewriting)
+
+
+CONTEXTUALIZE_SYSTEM_PROMPT = (
+    "Given a chat history and the latest user question which might reference "
+    "context in the chat history, rewrite it into a standalone question that "
+    "can be understood without the chat history. Do NOT answer the question, "
+    "just reformulate it if needed, otherwise return it exactly as given."
+)
+
+
+def contextualize_query_node(state: AgentState) -> AgentState:
+    """Rewrite a follow-up question into a standalone query using chat history.
+
+    Runs first in the graph, before routing/retrieval, since everything
+    downstream (routing, vector search) depends on the query making sense
+    on its own — without this, follow-ups like "what about X?" retrieve
+    poorly because they have no anchor to the prior topic.
+    """
+    history = state.get("chat_history")
+    if not history:
+        # first turn — nothing to contextualize against
+        return state
+
+    history_text = _format_chat_history(history)
+    user_prompt = f"Chat history:\n{history_text}\n\nLatest question: {state['query']}"
+
+    rewritten = _call_llm(
+        system_prompt=CONTEXTUALIZE_SYSTEM_PROMPT,
+        user_prompt=user_prompt,
+    )
+
+    return {**state, "query": rewritten, "original_query": rewritten}
+
+def classify_query_route(query: str) -> str:
+    normalized = (query or "").strip().lower()
+    if not normalized:
+        return "vectorstore"
+
+    web_keywords = [
+        "latest", "news", "today", "current", "weather", "stock",
+        "price", "game", "release", "version", "trend", "who won",
+        "search the web", "web search"
+    ]
+    document_keywords = [
+        "database", "db", "schema", "table", "column", "row", "sql",
+        "query", "record", "uploaded", "document", "file", "pdf",
+        "context", "index", "repository", "dataset", "data model",
+        "relation", "join", "primary key", "foreign key"
+    ]
+
+    if any(keyword in normalized for keyword in web_keywords):
+        return "web_search"
+    if any(keyword in normalized for keyword in document_keywords):
+        return "vectorstore"
+    return "vectorstore"
 
 
 def router_question(state: AgentState) -> str:
-    """Route the question to either 'vectorstore', 'web_search', or 'direct'."""
+    route = classify_query_route(state["query"])
+    if route in {"vectorstore", "web_search"}:
+        return route
+
     response = _call_llm(
         system_prompt=settings.route_question_prompt,
-        user_prompt=state["query"])
-    if "web_search" in response or "web search" in response:
+        user_prompt=state["query"]
+    )
+    if "web_search" in response.lower():
         return "web_search"
-    if "direct" in response:
-        return "direct"
     return "vectorstore"
 
 
 def retrieve(state: AgentState) -> AgentState:
-    """Retrieve documents from vector store or web search based on routing."""
     docs = retrieve_relevant_chunks(
         index_name=state["index_name"], query=state["query"], top_k=state["top_k"]
-        )
+    )
     return {**state, "documents": docs}
 
 
 def grade_documents(state: AgentState) -> AgentState:
-    """Grade retrieved documents for relevance to the original query."""
-    relevant_docs = []
-    for doc in state["documents"]:
-        grade = _call_llm(
-            system_prompt="you are a helpful assistant. Grade whether a passage is relevant to a question. Respond with only 'yes' or 'no'.",
-            user_prompt=f"Question: {state['original_query']}\n\nDocument: {doc['text']}"
-        )
-        if "yes" in grade.lower():
-            relevant_docs.append(doc)
+    """Batch-grade retrieved documents to reduce network turnarounds."""
+    if not state["documents"]:
+        return state
+    doc_snippets = "\n\n".join(
+        [f"Document [{i}]: {doc['text']}" for i, doc in enumerate(state["documents"])]
+    )
+    system = (
+        "You are an evaluator. Given a question and a list of numbered documents, "
+        "identify which documents contain relevant information to answer the question. "
+        "Return ONLY a comma-separated list of relevant document indices (e.g., '0, 2'). "
+        "If none are relevant, return 'none'."
+    )
+    user = f"Question: {state['original_query']}\n\nDocuments:\n{doc_snippets}"
+    verdict = _call_llm(system_prompt=system, user_prompt=user).lower()
+    if "none" in verdict or not verdict.strip():
+        return {**state, "documents": []}
+    # Extract clean integer indices safely using set parsing
+    relevant_indices = {
+        int(token)
+        for token in verdict.replace(",", " ").split()
+        if token.isdigit()
+    }
+    relevant_docs = [
+        doc for idx, doc in enumerate(state["documents"])
+        if idx in relevant_indices
+    ]
     return {**state, "documents": relevant_docs}
 
 
@@ -263,13 +318,12 @@ def decide_to_generate(state: AgentState) -> str:
     if state["documents"]:
         return "generate"
     if state["grade_retries"] >= MAX_RETRIES:
-        # the document doesn't seem to have this - fall back to the web
-        # instead of forcing a generation with no context at all
+        state["fallback_reason"] = "max_retries_exceeded" 
         return "web_search"
     return "transform_query"
 
-
 def transform_query(state: AgentState) -> AgentState:
+    """Rewrite the query to be more effective for vector search retrieval."""
     system = (
         "Rewrite the user's question to be more effective for vector search "
         "retrieval against a document index. Return only the rewritten question."
@@ -278,12 +332,16 @@ def transform_query(state: AgentState) -> AgentState:
     return {**state, "query": rewritten, "grade_retries": state["grade_retries"] + 1}
 
 
+def _invoke_search_web(query: str, max_results: int = 3) -> List[Dict[str, Any]]:
+    if hasattr(search_web, "invoke"):
+        return search_web.invoke({"query": query, "max_results": max_results})
+    return search_web(query, max_results=max_results)
+
+
 def web_search_node(state: AgentState) -> AgentState:
     try:
-        results = search_web(state["original_query"], max_results=3)
+        results = _invoke_search_web(state["original_query"], max_results=3)
     except Exception:
-        # web search failing shouldn't crash the whole pipeline — fall
-        # through to generate(), which handles empty documents gracefully
         results = []
     return {**state, "documents": results, "used_web_search": True}
 
@@ -294,34 +352,28 @@ def generate(state: AgentState) -> AgentState:
         context_chunks=state["documents"],
         conversation_history=state.get("chat_history"),
     )
+    
     if state.get("used_web_search") and state["documents"]:
-        answer += "\n\n_This answer was generated using web search results, not your uploaded document._"
+        if state.get("fallback_reason") == "max_retries_exceeded":
+            answer += (
+                "\n\n> ⚠️ **Note:** No relevant context was found in your uploaded document/database "
+                f"after {MAX_RETRIES} retrieval attempts. This answer was generated using web search instead."
+            )
+        else:
+            answer += "\n\n_This answer was generated using web search results, not your uploaded document._"
+
     return {
         **state,
         "generation": answer,
         "generation_retries": state["generation_retries"] + 1,
     }
 
-
-def direct_answer(state: AgentState) -> AgentState:
-    history_text = _format_chat_history(state.get("chat_history"))
-
-    system = "You are a helpful assistant. Use the conversation history for context if relevant."
-    user = f"Conversation so far:\n{history_text}\n\nUser: {state['query']}"
-    answer = _call_llm(system, user)
-    return {**state, "generation": answer}
-
-
 def grade_generation(state: AgentState) -> str:
-    if not state["documents"]:
-        return "useful"  # nothing to check against — accept as-is
+    """Grade the generated answer to determine if it is useful or not."""
+    if not state["documents"] or state.get("used_web_search"):
+        return "useful"
 
     if state["generation_retries"] >= MAX_RETRIES:
-        return "useful"  # stop looping, accept whatever we have
-
-    if state.get("used_web_search"):
-        # web results are trusted as-is, matching the original diagram
-        # (web_search -> generate -> END, no retry loop on web-sourced answers)
         return "useful"
 
     context = "\n\n".join(d.get("text", "") for d in state["documents"])
@@ -336,28 +388,26 @@ def grade_generation(state: AgentState) -> str:
     )
     verdict = _call_llm(system, user).lower()
 
-    if "not_supported" in verdict:
-        return "not supported"
-    if "not_useful" in verdict:
-        return "not useful"
+    if "not_supported" in verdict or "not_useful" in verdict:
+        return "not_useful"
     return "useful"
-
 
 def build_agentic_pipeline() -> StateGraph:
     workflow = StateGraph(AgentState)
+    workflow.add_node("contextualize_query", contextualize_query_node)  # NEW
     workflow.add_node("retrieve", retrieve)
     workflow.add_node("grade_documents", grade_documents)
     workflow.add_node("transform_query", transform_query)
     workflow.add_node("web_search", web_search_node)
     workflow.add_node("generate", generate)
-    workflow.add_node("direct_answer", direct_answer)
 
-    workflow.set_conditional_entry_point(
+    workflow.set_entry_point("contextualize_query")                     # CHANGED
+    workflow.add_conditional_edges(                                     # CHANGED
+        "contextualize_query",
         router_question,
-        {"vectorstore": "retrieve", "web_search": "web_search", "direct": "direct_answer"},
+        {"vectorstore": "retrieve", "web_search": "web_search"},
     )
 
-    workflow.add_edge("direct_answer", END)
     workflow.add_edge("web_search", "generate")
     workflow.add_edge("retrieve", "grade_documents")
     workflow.add_conditional_edges(
@@ -373,7 +423,7 @@ def build_agentic_pipeline() -> StateGraph:
     workflow.add_conditional_edges(
         "generate",
         grade_generation,
-        {"not supported": "generate", "useful": END, "not useful": "transform_query"},
+        {"useful": END, "not_useful": "transform_query"},
     )
 
     return workflow.compile()
@@ -420,25 +470,11 @@ def answer_query(
     index_name: str,
     query: str,
     top_k: int = 5,
-    chat_history: List[Dict[str, Any]] | None = None,
-    file_path: str | None = None,
-    source_name: str | None = None,
+    chat_history: Optional[List[Dict[str, Any]]] = None,
+    file_path: Optional[str] = None,
+    source_name: Optional[str] = None,
     batch_size: int = 96,
 ) -> Dict[str, Any]:
-    """Answer a question, optionally ingesting a new file first.
-
-    - Pass file_path (and source_name) when there's a new document to
-      index before answering — it's ingested first, then folded into
-      the same agentic flow below.
-    - Omit file_path when the document is already indexed — this just
-      runs the agentic graph directly.
-
-    Either way, every answer routes through the agentic graph: chit-chat
-    skips retrieval, questions the document can't answer fall back to
-    web search, retrieved chunks are graded and the query rewritten on
-    bad retrieval, and the final answer's groundedness is checked before
-    it's returned.
-    """
     indexing_result = None
     if file_path is not None:
         indexing_result = ingest_and_index_document(

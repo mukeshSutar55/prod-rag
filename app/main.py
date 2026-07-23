@@ -13,8 +13,8 @@ PROJECT_ROOT = str(Path(__file__).resolve().parent.parent)
 if PROJECT_ROOT not in sys.path:
     sys.path.insert(0, PROJECT_ROOT)
 
-st.set_page_config(page_title="Prod RAG", page_icon="🤖", layout="wide")
-st.title("Prod RAG")
+st.set_page_config(page_title="RAG Chatbot", page_icon="🤖", layout="wide")
+st.title("RAG Chatbot")
 st.caption("Upload a document, then ask questions about it.")
 
 if "chat_history" not in st.session_state:

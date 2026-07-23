@@ -1,20 +1,24 @@
 from typing import Any, Dict, List
 
-try:
-    from duckduckgo_search import DDGS
-except ImportError:
-    DDGS = None
+from langchain.tools import tool
 
-
+@tool
 def search_web(query: str, max_results: int = 3) -> List[Dict[str, Any]]:
     """Search the web and return results shaped like retrieved chunks
     (text/source/score), so downstream grading/generation code can treat
     web results the same way as Pinecone matches.
     """
+    try:
+        from ddgs import DDGS
+    except ImportError:
+        try:
+            from duckduckgo_search import DDGS
+        except ImportError:
+            DDGS = None
     if DDGS is None:
         raise RuntimeError(
-            "Optional dependency 'duckduckgo-search' is not installed. "
-            "Install with: pip install duckduckgo-search"
+            "Optional dependency 'ddgs' is not installed. "
+            "Install with: pip install ddgs"
         )
 
     try:

@@ -32,3 +32,4 @@ langchain-docling
 streamlit==1.39.0
 duckduckgo-search
 langsmith==0.10.7
+ddgs

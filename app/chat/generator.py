@@ -52,6 +52,7 @@ def _format_history_text(conversation_history: List[Dict[str, Any]] | None) -> s
     return "\n".join(lines) if lines else "No prior conversation."
 
 
+
 def generate_answer(
     query: str,
     context_chunks: List[Dict[str, Any]],
@@ -72,9 +73,10 @@ def generate_answer(
 
     try:
         chain = build_answer_chain()
-        return chain.invoke(
+        answer = chain.invoke(
             {"question": query, "context": context_text, "history": history_text}
         )
+        return answer
     except Exception:
         preview = context_text[:700].rstrip()
         suffix = "..." if len(context_text) > 700 else ""

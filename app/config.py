@@ -16,6 +16,8 @@ class Settings:
     )
     llm_model: str = os.getenv("LLM_MODEL", "openai/gpt-oss-120b")
     groq_api_key: str = os.getenv("GROQ_API_KEY")
+    max_retries: int = int(os.getenv("MAX_RETRIES", "2"))
+
     prompt_template_system: str = os.getenv(
     "RAG_PROMPT_TEMPLATE",
                 "You are an expert assistant. Answer the user's question using only the provided context and the prior conversation history. Do not add information that is not supported by the context. If the question cannot be answered from the context, say so clearly.",
@@ -33,8 +35,6 @@ class Settings:
     "knowledge that a personal document wouldn't contain (e.g. 'who won "
     "the game last night', 'what's the latest version of X', 'search the "
     "web for...').\n"
-    "'direct' if it's a greeting, chit-chat, or something answerable with "
-    "no lookup at all.\n"
     "Respond with only that one word.",
 )
 
