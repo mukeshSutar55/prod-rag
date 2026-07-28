@@ -4,6 +4,10 @@ import os
 import time
 from pathlib import Path
 from typing import Any, Dict, List, Optional, TypedDict
+from langchain_core.messages import HumanMessage, AIMessage
+from typing import Annotated
+from langchain_core.messages import BaseMessage
+from langgraph.graph.message import add_messages
 
 from dotenv import load_dotenv
 load_dotenv()
@@ -17,6 +21,8 @@ from app.chat.tools import search_web
 from app.chat.vector_store import get_index_stats, get_pinecone_index, store_chunks
 from config import Settings
 
+import re
+
 settings = Settings()
 
 GROQ_API_KEY = os.getenv("GROQ_API_KEY")
@@ -25,6 +31,11 @@ if not GROQ_API_KEY:
 
 CACHE_PATH = Path(__file__).resolve().parent.parent / ".indexed_documents.json"
 MAX_RETRIES = 2
+
+llm = ChatGroq(
+    groq_api_key=GROQ_API_KEY,
+    model_name=settings.llm_model,
+)
 
 
 # ---------------------------------------------------------------------------
@@ -144,18 +155,16 @@ def _extract_matches(response: Any) -> List[Any]:
     return getattr(response, "matches", [])
 
 
-def _format_chat_history(chat_history: Optional[List[Dict[str, Any]]]) -> str:
-    if not chat_history:
+def _format_chat_history(messages):
+    if not messages:
         return "No prior conversation."
-
     lines = []
-    for turn in chat_history:
-        role = "User" if turn.get("role") == "user" else "Assistant"
-        text = str(turn.get("text", "")).strip()
-        if text:
-            lines.append(f"{role}: {text}")
-
-    return "\n".join(lines) if lines else "No prior conversation."
+    for message in messages:
+        if isinstance(message, HumanMessage):
+            lines.append(f"User: {message.content}")
+        else:
+            lines.append(f"Assistant: {message.content}")
+    return "\n".join(lines)
 
 
 def get_index_summary(index_name: str) -> Dict[str, Any]:
@@ -175,32 +184,37 @@ def get_index_summary(index_name: str) -> Dict[str, Any]:
 # Agentic Pipeline (LangGraph)
 # ---------------------------------------------------------------------------
 
-def _call_llm(system_prompt: str, user_prompt: str, model: str = settings.llm_model) -> str:
-    llm = ChatGroq(groq_api_key=GROQ_API_KEY, model_name=model)
+def _call_llm(system_prompt: str, user_prompt: str) -> str:
     for attempt in range(3):
         try:
-            response = llm.invoke([("system", system_prompt), ("human", user_prompt)])
+            response = llm.invoke([
+                ("system", system_prompt),
+                ("human", user_prompt),
+            ])
             return response.content.strip()
+
         except Exception:
             if attempt < 2:
                 time.sleep(2 ** attempt)
                 continue
             raise
-    raise RuntimeError("LLM call failed after retries")
 
+    raise RuntimeError("LLM call failed after retries")
 
 class AgentState(TypedDict):
     query: str
     original_query: str
+    user_id: str
     index_name: str
     top_k: int
-    chat_history: Optional[List[Dict[str, Any]]]
+    messages: Annotated[list[BaseMessage], add_messages]
     documents: List[Dict[str, Any]]
     used_web_search: bool
     generation: str
     grade_retries: int
     generation_retries: int
     fallback_reason: Optional[str]
+    retrieved_memories: List[Dict[str, Any]]
 
 
 # SHort term Memory
@@ -215,34 +229,33 @@ CONTEXTUALIZE_SYSTEM_PROMPT = (
     "just reformulate it if needed, otherwise return it exactly as given."
 )
 
-
 def contextualize_query_node(state: AgentState) -> AgentState:
-    """Rewrite a follow-up question into a standalone query using chat history.
-
-    Runs first in the graph, before routing/retrieval, since everything
-    downstream (routing, vector search) depends on the query making sense
-    on its own — without this, follow-ups like "what about X?" retrieve
-    poorly because they have no anchor to the prior topic.
-    """
-    history = state.get("chat_history")
+    history = state.get("messages", [])[:-1]  # everything except the current query
     if not history:
-        # first turn — nothing to contextualize against
         return state
 
     history_text = _format_chat_history(history)
     user_prompt = f"Chat history:\n{history_text}\n\nLatest question: {state['query']}"
-
-    rewritten = _call_llm(
-        system_prompt=CONTEXTUALIZE_SYSTEM_PROMPT,
-        user_prompt=user_prompt,
-    )
-
+    rewritten = _call_llm(system_prompt=CONTEXTUALIZE_SYSTEM_PROMPT, user_prompt=user_prompt)
     return {**state, "query": rewritten, "original_query": rewritten}
+
+
+DIRECT_PATTERNS = re.compile(
+    r"^\s*(hi|hello|hey|yo|good\s*(morning|afternoon|evening)|"
+    r"bye|goodbye|see\s*ya|see\s*you|thanks?,?\s*bye|"
+    r"thanks?|thank\s*you|ok|okay|cool|got\s*it|"
+    r"how are you|what'?s up|sup)\s*[!.,]*\s*$",
+    re.IGNORECASE,
+)
+
 
 def classify_query_route(query: str) -> str:
     normalized = (query or "").strip().lower()
     if not normalized:
         return "vectorstore"
+
+    if DIRECT_PATTERNS.match(normalized):
+        return "direct"
 
     web_keywords = [
         "latest", "news", "today", "current", "weather", "stock",
@@ -263,9 +276,10 @@ def classify_query_route(query: str) -> str:
     return "vectorstore"
 
 
+
 def router_question(state: AgentState) -> str:
     route = classify_query_route(state["query"])
-    if route in {"vectorstore", "web_search"}:
+    if route in {"vectorstore", "web_search", "direct"}:
         return route
 
     response = _call_llm(
@@ -277,6 +291,21 @@ def router_question(state: AgentState) -> str:
     return "vectorstore"
 
 
+
+
+def generate_direct(state: AgentState) -> AgentState:
+    history = state.get("messages", [])[:-1]  # exclude the current query, same pattern as contextualize_query_node
+    history_text = _format_chat_history(history)
+    user_prompt = f"Conversation history:\n{history_text}\n\nUser: {state['original_query']}"
+    answer = _call_llm(
+        system_prompt=settings.direct_response_prompt,
+        user_prompt=user_prompt,
+    )
+    return {
+        **state,
+        "generation": answer,
+        "generation_retries": state["generation_retries"] + 1,
+    }
 def retrieve(state: AgentState) -> AgentState:
     docs = retrieve_relevant_chunks(
         index_name=state["index_name"], query=state["query"], top_k=state["top_k"]
@@ -291,12 +320,7 @@ def grade_documents(state: AgentState) -> AgentState:
     doc_snippets = "\n\n".join(
         [f"Document [{i}]: {doc['text']}" for i, doc in enumerate(state["documents"])]
     )
-    system = (
-        "You are an evaluator. Given a question and a list of numbered documents, "
-        "identify which documents contain relevant information to answer the question. "
-        "Return ONLY a comma-separated list of relevant document indices (e.g., '0, 2'). "
-        "If none are relevant, return 'none'."
-    )
+    system = settings.grade_document_prompt
     user = f"Question: {state['original_query']}\n\nDocuments:\n{doc_snippets}"
     verdict = _call_llm(system_prompt=system, user_prompt=user).lower()
     if "none" in verdict or not verdict.strip():
@@ -324,10 +348,8 @@ def decide_to_generate(state: AgentState) -> str:
 
 def transform_query(state: AgentState) -> AgentState:
     """Rewrite the query to be more effective for vector search retrieval."""
-    system = (
-        "Rewrite the user's question to be more effective for vector search "
-        "retrieval against a document index. Return only the rewritten question."
-    )
+    system = settings.transform_query_prompt
+
     rewritten = _call_llm(system, state["query"])
     return {**state, "query": rewritten, "grade_retries": state["grade_retries"] + 1}
 
@@ -350,7 +372,7 @@ def generate(state: AgentState) -> AgentState:
     answer = generate_answer(
         query=state["original_query"],
         context_chunks=state["documents"],
-        conversation_history=state.get("chat_history"),
+        conversation_history=state["messages"],
     )
     
     if state.get("used_web_search") and state["documents"]:
@@ -363,25 +385,25 @@ def generate(state: AgentState) -> AgentState:
             answer += "\n\n_This answer was generated using web search results, not your uploaded document._"
 
     return {
-        **state,
-        "generation": answer,
-        "generation_retries": state["generation_retries"] + 1,
-    }
+    **state,
+    "generation": answer,
+    "generation_retries": state["generation_retries"] + 1,
+    "messages": [AIMessage(content=answer)],
+}
 
 def grade_generation(state: AgentState) -> str:
     """Grade the generated answer to determine if it is useful or not."""
+    
     if not state["documents"] or state.get("used_web_search"):
         return "useful"
 
-    if state["generation_retries"] >= MAX_RETRIES:
+    # Termination check: check both generation retries AND grade retries
+    if state["generation_retries"] >= MAX_RETRIES or state["grade_retries"] >= MAX_RETRIES:
+        
         return "useful"
 
     context = "\n\n".join(d.get("text", "") for d in state["documents"])
-    system = (
-        "Check whether an answer is grounded in the given context (not "
-        "hallucinated) and actually addresses the question. Respond with "
-        "exactly one of: 'supported', 'not_supported', 'not_useful'."
-    )
+    system = settings.grade_generation_prompt
     user = (
         f"Context:\n{context}\n\nQuestion: {state['original_query']}\n\n"
         f"Answer:\n{state['generation']}"
@@ -394,20 +416,26 @@ def grade_generation(state: AgentState) -> str:
 
 def build_agentic_pipeline() -> StateGraph:
     workflow = StateGraph(AgentState)
-    workflow.add_node("contextualize_query", contextualize_query_node)  # NEW
+    workflow.add_node("contextualize_query", contextualize_query_node)
     workflow.add_node("retrieve", retrieve)
     workflow.add_node("grade_documents", grade_documents)
     workflow.add_node("transform_query", transform_query)
     workflow.add_node("web_search", web_search_node)
     workflow.add_node("generate", generate)
+    workflow.add_node("generate_direct", generate_direct)          
 
-    workflow.set_entry_point("contextualize_query")                     # CHANGED
-    workflow.add_conditional_edges(                                     # CHANGED
+    workflow.set_entry_point("contextualize_query")
+    workflow.add_conditional_edges(
         "contextualize_query",
         router_question,
-        {"vectorstore": "retrieve", "web_search": "web_search"},
+        {
+            "vectorstore": "retrieve",
+            "web_search": "web_search",
+            "direct": "generate_direct",                            
+        },
     )
 
+    workflow.add_edge("generate_direct", END)                       
     workflow.add_edge("web_search", "generate")
     workflow.add_edge("retrieve", "grade_documents")
     workflow.add_conditional_edges(
@@ -428,8 +456,8 @@ def build_agentic_pipeline() -> StateGraph:
 
     return workflow.compile()
 
-
 _graph = None
+
 
 
 def get_agentic_graph():
@@ -439,32 +467,51 @@ def get_agentic_graph():
     return _graph
 
 
+
+
 def answer_query_agentic(
     index_name: str,
     query: str,
     top_k: int = 5,
     chat_history: Optional[List[Dict[str, Any]]] = None,
 ) -> Dict[str, Any]:
+
     graph = get_agentic_graph()
+
+    # Convert Streamlit chat history to LangChain messages
+    messages = []
+
+    if chat_history:
+        for msg in chat_history:
+            if msg["role"] == "user":
+                messages.append(HumanMessage(content=msg["text"]))
+            else:
+                messages.append(AIMessage(content=msg["text"]))
+
+    # Add the current user question
+    messages.append(HumanMessage(content=query))
+
     initial_state: AgentState = {
-        "query": query,
-        "original_query": query,
-        "index_name": index_name,
-        "top_k": top_k,
-        "chat_history": chat_history,
-        "documents": [],
-        "used_web_search": False,
-        "generation": "",
-        "grade_retries": 0,
-        "generation_retries": 0,
-    }
+    "query": query,
+    "original_query": query,
+    "index_name": index_name,
+    "top_k": top_k,
+    "messages": messages,
+    "documents": [],
+    "used_web_search": False,
+    "generation": "",
+    "grade_retries": 0,
+    "generation_retries": 0,
+    "fallback_reason": None,
+}
+
     final_state = graph.invoke(initial_state)
+
     return {
         "answer": final_state.get("generation", ""),
         "retrieved_chunks": final_state.get("documents", []),
         "used_web_search": final_state.get("used_web_search", False),
     }
-
 
 def answer_query(
     index_name: str,

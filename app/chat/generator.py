@@ -5,6 +5,7 @@ from dotenv import load_dotenv
 from langchain_core.output_parsers import StrOutputParser
 from langchain_core.prompts import ChatPromptTemplate
 from langchain_groq import ChatGroq
+from langchain_core.messages import BaseMessage , HumanMessage
 
 load_dotenv()
 from app.config import Settings
@@ -38,25 +39,31 @@ def build_answer_chain(model_name: str | None = None):
     return prompt | llm | StrOutputParser()
 
 
-def _format_history_text(conversation_history: List[Dict[str, Any]] | None) -> str:
+def _format_history_text(
+    conversation_history: list[BaseMessage] | None,
+) -> str:
     if not conversation_history:
         return "No prior conversation."
 
     lines = []
-    for turn in conversation_history:
-        role = "User" if turn.get("role") == "user" else "Assistant"
-        text = str(turn.get("text", "")).strip()
+
+    for message in conversation_history:
+        if isinstance(message, HumanMessage):
+            role = "User"
+        else:
+            role = "Assistant"
+
+        text = message.content.strip()
+
         if text:
             lines.append(f"{role}: {text}")
 
     return "\n".join(lines) if lines else "No prior conversation."
 
-
-
 def generate_answer(
     query: str,
     context_chunks: List[Dict[str, Any]],
-    conversation_history: List[Dict[str, Any]] | None = None,
+    conversation_history: list[BaseMessage] | None = None,
 ) -> str:
     """Generate an answer from retrieved context with a LangChain chain."""
     if not context_chunks:

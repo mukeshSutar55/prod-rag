@@ -1,6 +1,6 @@
 from typing import Any, Dict, List
 
-from langchain.tools import tool
+from langchain_core.tools import tool
 
 @tool
 def search_web(query: str, max_results: int = 3) -> List[Dict[str, Any]]:
