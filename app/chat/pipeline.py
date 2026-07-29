@@ -60,16 +60,29 @@ def compute_file_hash(file_path: str) -> str:
             hash_obj.update(chunk)
     return hash_obj.hexdigest()
 
-def _get_cached_documents(index_name: str) -> Dict[str, Any]:
-    cache = _load_index_cache()
-    return cache.get(index_name, {})
+def _cache_scope(index_name: str, namespace: Optional[str]) -> str:
+    # Scope the local indexing cache by namespace too, so the same file
+    # uploaded by two different users is tracked/indexed independently,
+    # and one user's "already indexed" cache hit never short-circuits
+    # another user's upload of the same file.
+    return f"{index_name}::{namespace or 'default'}"
 
-def is_document_indexed(index_name: str, doc_hash: str) -> bool:
-    return doc_hash in _get_cached_documents(index_name)
-
-def mark_document_indexed(index_name: str, doc_hash: str, metadata: Dict[str, Any]) -> None:
+def _get_cached_documents(index_name: str, namespace: Optional[str] = None) -> Dict[str, Any]:
     cache = _load_index_cache()
-    index_cache = cache.setdefault(index_name, {})
+    return cache.get(_cache_scope(index_name, namespace), {})
+
+def is_document_indexed(index_name: str, doc_hash: str, namespace: Optional[str] = None) -> bool:
+    return doc_hash in _get_cached_documents(index_name, namespace)
+
+def mark_document_indexed(
+    index_name: str,
+    doc_hash: str,
+    metadata: Dict[str, Any],
+    namespace: Optional[str] = None,
+) -> None:
+    cache = _load_index_cache()
+    scope = _cache_scope(index_name, namespace)
+    index_cache = cache.setdefault(scope, {})
     index_cache[doc_hash] = metadata
     _save_index_cache(cache)
 
@@ -77,13 +90,18 @@ def ingest_and_index_document(
     file_path: str,
     source_name: str,
     index_name: str,
+    namespace: Optional[str] = None,
     batch_size: int = 96,
 ) -> Dict[str, Any]:
+    """`namespace` should be the user_id the uploaded document belongs to —
+    it's what keeps one user's documents out of another user's search
+    results in Pinecone."""
     doc_hash = compute_file_hash(file_path)
-    if is_document_indexed(index_name, doc_hash):
-        cached = _get_cached_documents(index_name)[doc_hash]
+    if is_document_indexed(index_name, doc_hash, namespace):
+        cached = _get_cached_documents(index_name, namespace)[doc_hash]
         return {
             "index_name": index_name,
+            "namespace": namespace,
             "chunk_count": cached.get("chunk_count", 0),
             "stored_chunk_ids": cached.get("stored_chunk_ids", []),
             "status": "already_indexed",
@@ -91,16 +109,17 @@ def ingest_and_index_document(
         }
 
     chunks = ingest_file(file_path, source_name=source_name)
-    result = store_chunks(chunks, index_name=index_name, batch_size=batch_size)
+    result = store_chunks(chunks, index_name=index_name, namespace=namespace, batch_size=batch_size)
 
     payload = {
         "index_name": index_name,
+        "namespace": namespace,
         "chunk_count": len(chunks),
         "stored_chunk_ids": result["stored_chunk_ids"],
         "status": "indexed",
         "doc_hash": doc_hash,
     }
-    mark_document_indexed(index_name, doc_hash, payload)
+    mark_document_indexed(index_name, doc_hash, payload, namespace)
     return payload
 
 
@@ -108,7 +127,14 @@ def ingest_and_index_document(
 # Retrieval & Formatting
 # ---------------------------------------------------------------------------
 
-def retrieve_relevant_chunks(index_name: str, query: str, top_k: int = 5) -> List[Dict[str, Any]]:
+def retrieve_relevant_chunks(
+    index_name: str,
+    query: str,
+    namespace: Optional[str] = None,
+    top_k: int = 5,
+) -> List[Dict[str, Any]]:
+    """`namespace` scopes the Pinecone query to one user's partition of the
+    index, so results never include another user's chunks."""
     if not query.strip():
         raise ValueError("query must not be empty")
 
@@ -118,7 +144,12 @@ def retrieve_relevant_chunks(index_name: str, query: str, top_k: int = 5) -> Lis
     if not embeddings:
         return []
 
-    response = index.query(vector=embeddings[0], top_k=top_k, include_metadata=True)
+    response = index.query(
+        vector=embeddings[0],
+        top_k=top_k,
+        include_metadata=True,
+        namespace=namespace,
+    )
     matches = _extract_matches(response)
 
     retrieved_chunks: List[Dict[str, Any]] = []
@@ -240,6 +271,9 @@ def contextualize_query_node(state: AgentState) -> AgentState:
     return {**state, "query": rewritten, "original_query": rewritten}
 
 
+
+
+
 DIRECT_PATTERNS = re.compile(
     r"^\s*(hi|hello|hey|yo|good\s*(morning|afternoon|evening)|"
     r"bye|goodbye|see\s*ya|see\s*you|thanks?,?\s*bye|"
@@ -249,7 +283,7 @@ DIRECT_PATTERNS = re.compile(
 )
 
 
-def classify_query_route(query: str) -> str:
+def classify_query_route(query: str) -> Optional[str]:
     normalized = (query or "").strip().lower()
     if not normalized:
         return "vectorstore"
@@ -257,37 +291,28 @@ def classify_query_route(query: str) -> str:
     if DIRECT_PATTERNS.match(normalized):
         return "direct"
 
-    web_keywords = [
-        "latest", "news", "today", "current", "weather", "stock",
-        "price", "game", "release", "version", "trend", "who won",
-        "search the web", "web search"
-    ]
-    document_keywords = [
-        "database", "db", "schema", "table", "column", "row", "sql",
-        "query", "record", "uploaded", "document", "file", "pdf",
-        "context", "index", "repository", "dataset", "data model",
-        "relation", "join", "primary key", "foreign key"
-    ]
-
-    if any(keyword in normalized for keyword in web_keywords):
-        return "web_search"
-    if any(keyword in normalized for keyword in document_keywords):
-        return "vectorstore"
-    return "vectorstore"
-
+    return None  # ambiguous — let the LLM router decide
 
 
 def router_question(state: AgentState) -> str:
     route = classify_query_route(state["query"])
-    if route in {"vectorstore", "web_search", "direct"}:
+    if route is not None:
         return route
+
+    # Prefer vectorstore whenever we have an index.
+    if state.get("index_name"):
+        return "vectorstore"
 
     response = _call_llm(
         system_prompt=settings.route_question_prompt,
-        user_prompt=state["query"]
-    )
-    if "web_search" in response.lower():
+        user_prompt=state["query"],
+    ).strip().lower()
+
+    if response == "web_search":
         return "web_search"
+    if response == "direct":
+        return "direct"
+
     return "vectorstore"
 
 
@@ -308,7 +333,10 @@ def generate_direct(state: AgentState) -> AgentState:
     }
 def retrieve(state: AgentState) -> AgentState:
     docs = retrieve_relevant_chunks(
-        index_name=state["index_name"], query=state["query"], top_k=state["top_k"]
+        index_name=state["index_name"],
+        query=state["query"],
+        namespace=state["user_id"],
+        top_k=state["top_k"],
     )
     return {**state, "documents": docs}
 
@@ -472,9 +500,12 @@ def get_agentic_graph():
 def answer_query_agentic(
     index_name: str,
     query: str,
+    user_id: str,
     top_k: int = 5,
     chat_history: Optional[List[Dict[str, Any]]] = None,
 ) -> Dict[str, Any]:
+    """`user_id` doubles as the Pinecone namespace, keeping each user's
+    documents and retrieval isolated from every other user."""
 
     graph = get_agentic_graph()
 
@@ -492,18 +523,20 @@ def answer_query_agentic(
     messages.append(HumanMessage(content=query))
 
     initial_state: AgentState = {
-    "query": query,
-    "original_query": query,
-    "index_name": index_name,
-    "top_k": top_k,
-    "messages": messages,
-    "documents": [],
-    "used_web_search": False,
-    "generation": "",
-    "grade_retries": 0,
-    "generation_retries": 0,
-    "fallback_reason": None,
-}
+        "query": query,
+        "original_query": query,
+        "user_id": user_id,
+        "index_name": index_name,
+        "top_k": top_k,
+        "messages": messages,
+        "documents": [],
+        "used_web_search": False,
+        "generation": "",
+        "grade_retries": 0,
+        "generation_retries": 0,
+        "fallback_reason": None,
+        "retrieved_memories": [],
+    }
 
     final_state = graph.invoke(initial_state)
 
@@ -516,23 +549,28 @@ def answer_query_agentic(
 def answer_query(
     index_name: str,
     query: str,
+    user_id: str,
     top_k: int = 5,
     chat_history: Optional[List[Dict[str, Any]]] = None,
     file_path: Optional[str] = None,
     source_name: Optional[str] = None,
     batch_size: int = 96,
 ) -> Dict[str, Any]:
+    """`user_id` is required end-to-end: used as the Pinecone namespace for
+    both ingestion and retrieval, so it must always be the same, correctly
+    identified user across a session."""
     indexing_result = None
     if file_path is not None:
         indexing_result = ingest_and_index_document(
             file_path=file_path,
             source_name=source_name or file_path,
             index_name=index_name,
+            namespace=user_id,
             batch_size=batch_size,
         )
 
     result = answer_query_agentic(
-        index_name=index_name, query=query, top_k=top_k, chat_history=chat_history
+        index_name=index_name, query=query, user_id=user_id, top_k=top_k, chat_history=chat_history
     )
 
     if indexing_result is not None:

@@ -1,8 +1,6 @@
 """Application configuration for the RAG chatbot."""
 
-import os
 from dataclasses import dataclass
-
 from dotenv import load_dotenv
 
 load_dotenv()
@@ -10,44 +8,60 @@ load_dotenv()
 
 @dataclass
 class Settings:
-    """Application settings loaded from environment variables."""
-    embedding_model: str = os.getenv(
-        "EMBEDDING_MODEL", "nvidia/nemotron-3-embed-1b:free"
-    )
-    llm_model: str = os.getenv("LLM_MODEL", "openai/gpt-oss-120b")
-    groq_api_key: str = os.getenv("GROQ_API_KEY")
-    max_retries: int = int(os.getenv("MAX_RETRIES", "2"))
+    """Application settings."""
 
-    prompt_template_system: str = os.getenv(
-    "RAG_PROMPT_TEMPLATE",
-                "You are an expert assistant. Answer the user's question using only the provided context and the prior conversation history. Do not add information that is not supported by the context. If the question cannot be answered from the context, say so clearly.",
+    embedding_model: str = "nvidia/nemotron-3-embed-1b:free"
+    llm_model: str = "openai/gpt-oss-120b"
+    max_retries: int = 2
+
+    prompt_template_system: str = (
+        "You are an expert assistant. Answer the user's question using only "
+        "the provided context and the prior conversation history. Do not add "
+        "information that is not supported by the context. If the question "
+        "cannot be answered from the context, say so clearly."
     )
-    prompt_template_human: str = os.getenv(
-        "RAG_PROMPT_TEMPLATE_HUMAN",
-        "Conversation history:\n{history}\n\nRetrieved context:\n{context}\n\nAnswer the question in a clean, concise format. Use bullets, numbered steps, or short paragraphs when helpful. If the user request implies a chart, diagram, or plot and it can be derived from the context, describe the visualization with axes, labels, and data points. Focus on accuracy, clarity, and only the retrieved context. Question: {question}",
+
+    prompt_template_human: str = (
+        "Conversation history:\n{history}\n\n"
+        "Retrieved context:\n{context}\n\n"
+        "Answer the question in a clean, concise format. Use bullets, numbered "
+        "steps, or short paragraphs when helpful. If the user request implies "
+        "a chart, diagram, or plot and it can be derived from the context, "
+        "describe the visualization with axes, labels, and data points. "
+        "Focus on accuracy, clarity, and only the retrieved context. "
+        "Question: {question}"
     )
-    direct_response_prompt : str = os.getenv(
-         "DIRECT_RESPONSE_PROMPT",
-         "You are a helpful, friendly assistant. Respond naturally and directly "
-    "to the user's message using the conversation history for context. "
-    "Do not mention documents, databases, or search tools unless the user "
-    "brings them up first."
+
+    direct_response_prompt: str = (
+        "You are a helpful, friendly assistant. Respond naturally and directly "
+        "to the user's message using the conversation history for context. "
+        "If the user says hi or introduces themselves, respond in a friendly manner. "
+        "Do not mention documents, databases, or search tools unless the user "
+        "brings them up first."
     )
-    route_question_prompt: str = os.getenv(
-    "ROUTE_QUESTION_PROMPT",
-    "Classify the user's message as exactly one word:\n"
-    "'vectorstore' if answering it requires looking up information from "
-    "the user's uploaded document.\n"
-    "'web_search' if it needs current events, external facts, or general "
-    "knowledge that a personal document wouldn't contain (e.g. 'who won "
-    "the game last night', 'what's the latest version of X', 'search the "
-    "web for...').\n"
-    "Respond with only that one word.",)
+
+    route_question_prompt: str = '''
+        You are routing a user's request.
+
+Return exactly one word:
+
+direct
+vectorstore
+web_search
+
+Rules:
+
+- direct: greetings, thanks, small talk, introductions, or questions about the assistant.
+
+- vectorstore: if the user has uploaded documents and the question could reasonably be answered from those documents. Prefer vectorstore whenever there is any possibility the uploaded documents are relevant, even if the topic is also general knowledge.
+
+- web_search: only if the answer clearly requires information that would not exist in the uploaded documents, such as current news, today's events, live prices, weather, or recent software releases.
+
+Return only one word'''
 
 
-    grade_document_prompt: str = os.getenv(
-    "GRADE_DOCUMENT_PROMPT",
-    '''You are an expert document relevance evaluator for a Retrieval-Augmented Generation (RAG) system.
+    grade_document_prompt: str = """
+You are an expert document relevance evaluator for a Retrieval-Augmented Generation (RAG) system.
 
 Your task is to identify which retrieved documents should be passed to the answer generation stage.
 
@@ -78,6 +92,7 @@ A set is an unordered collection that stores only unique elements.
 
 Document 2:
 Python dictionaries store key-value pairs.
+
 Correct Output:
 0,1
 
@@ -110,18 +125,15 @@ Output Rules:
 - No markdown.
 - If none of the documents contribute useful information, return exactly:
 
-none'''
+none
+"""
+
+    transform_query_prompt: str = (
+        "Rewrite the user's question to be more effective for vector search "
+        "retrieval against a document index. Return only the rewritten question."
     )
 
-    transform_query_prompt: str = os.getenv(
-    "TRANSFORM_QUERY_PROMPT",
-    "Rewrite the user's question to be more effective for vector search "
-    "retrieval against a document index. Return only the rewritten question.",
-)
-
-    grade_generation_prompt: str = os.getenv(
-    "GRADE_GENERATION_PROMPT",
-    """
+    grade_generation_prompt: str = """
 You are an expert evaluator for a Retrieval-Augmented Generation (RAG) system.
 
 Evaluate whether the generated answer satisfies BOTH of the following:
@@ -147,13 +159,9 @@ not_supported
 not_useful
 
 Return nothing else.
-"""
-)
+""" 
 
-    direct_answer_prompt: str = os.getenv(
-    "DIRECT_ANSWER_PROMPT",
-    "You are a helpful assistant. Use the conversation history for context if relevant.",
-)
+    
 
 
 settings = Settings()

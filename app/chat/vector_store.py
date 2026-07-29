@@ -1,6 +1,6 @@
 import os
 import time
-from typing import List
+from typing import List, Optional, Dict, Any
 
 import requests
 from dotenv import load_dotenv
@@ -9,7 +9,6 @@ from pinecone import Pinecone, ServerlessSpec
 
 from app.chat.embeddings import embed_chunks
 from app.chat.ingestion import Chunk, ingest_file
-
 
 
 PINECONE_API_KEY = os.getenv("PINECONE_API_KEY")
@@ -53,14 +52,18 @@ def _embed_with_retry(batch: List[Chunk]) -> List[List[float]]:
                 time.sleep(wait)
                 continue
             raise
-    raise RuntimeError("Unreachable")  # loop always returns or raises
+    raise RuntimeError("Unreachable")
 
 
-def store_chunks(chunks: List[Chunk], index_name: str, batch_size: int = 96):
+def store_chunks(
+    chunks: List[Chunk], 
+    index_name: str, 
+    namespace: Optional[str] = None, 
+    batch_size: int = 96
+) -> Dict[str, Any]:
     """Embed chunks via OpenRouter (with retry) and upsert into Pinecone batch-by-batch.
 
-    Returns a summary of which chunk_ids were successfully stored, so a
-    partial failure can be resumed instead of re-embedding everything.
+    Supports writing to a specific Pinecone namespace for multi-tenancy.
     """
     if not chunks:
         raise ValueError("chunks must not be empty")
@@ -116,18 +119,25 @@ def store_chunks(chunks: List[Chunk], index_name: str, batch_size: int = 96):
         ]
 
         try:
-            index.upsert(vectors=vectors)
+            # Pass namespace parameter during upsert
+            index.upsert(vectors=vectors, namespace=namespace)
         except Exception as e:
             raise RuntimeError(
-                f"Pinecone upsert failed for batch {i}-{i + len(batch)}. "
+                f"Pinecone upsert failed for batch {i}-{i + len(batch)} in namespace '{namespace}'. "
                 f"First vector id={vectors[0]['id']} length={len(vectors[0]['values'])}. Error: {e}"
             ) from e
 
         stored_ids.extend(v["id"] for v in vectors)
 
-    return {"index": index, "stored_chunk_ids": stored_ids}
+    return {"index": index, "stored_chunk_ids": stored_ids, "namespace": namespace}
 
 
-def ingest_and_store(file_path: str, source_name: str, index_name: str):
+def ingest_and_store(
+    file_path: str, 
+    source_name: str, 
+    index_name: str, 
+    namespace: Optional[str] = None
+):
+    """Ingest a file and store its chunks in Pinecone under an optional namespace."""
     chunks = ingest_file(file_path, source_name=source_name)
-    return store_chunks(chunks, index_name=index_name)
+    return store_chunks(chunks, index_name=index_name, namespace=namespace)
