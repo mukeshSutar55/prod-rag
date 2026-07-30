@@ -2,7 +2,7 @@
 
 from dataclasses import dataclass
 from dotenv import load_dotenv
-
+import os 
 load_dotenv()
 
 
@@ -12,14 +12,18 @@ class Settings:
 
     embedding_model: str = "nvidia/nemotron-3-embed-1b:free"
     llm_model: str = "openai/gpt-oss-120b"
+    eval_model: str = os.getenv("EVAL_MODEL", "qwen/qwen3.6-27b")
     max_retries: int = 2
 
     prompt_template_system: str = (
-        "You are an expert assistant. Answer the user's question using only "
-        "the provided context and the prior conversation history. Do not add "
-        "information that is not supported by the context. If the question "
-        "cannot be answered from the context, say so clearly."
-    )
+    "You are an expert assistant. Answer the user's question strictly using "
+    "only the provided context and the prior conversation history. Do not use "
+    "outside knowledge or assume details not supported by the context. "
+    "If the answer cannot be determined from the context, state clearly that "
+    "the information is not available.\n\n"
+    "Formatting rule: If your answer includes code, format it in clean, "
+    "well-structured code blocks with the correct language identifier."
+)
 
     prompt_template_human: str = (
         "Conversation history:\n{history}\n\n"
@@ -40,24 +44,21 @@ class Settings:
         "brings them up first."
     )
 
-    route_question_prompt: str = '''
-        You are routing a user's request.
-
-Return exactly one word:
-
-direct
-vectorstore
-web_search
-
-Rules:
-
-- direct: greetings, thanks, small talk, introductions, or questions about the assistant.
-
-- vectorstore: if the user has uploaded documents and the question could reasonably be answered from those documents. Prefer vectorstore whenever there is any possibility the uploaded documents are relevant, even if the topic is also general knowledge.
-
-- web_search: only if the answer clearly requires information that would not exist in the uploaded documents, such as current news, today's events, live prices, weather, or recent software releases.
-
-Return only one word'''
+    route_question_prompt: str = (
+    "You are routing a user's request.\n\n"
+    "Return exactly one word:\n\n"
+    "direct\n"
+    "vectorstore\n"
+    "web_search\n\n"
+    "Rules:\n\n"
+    "- direct: greetings, thanks, small talk, introductions, or questions about the assistant.\n\n"
+    "- vectorstore: if the user has uploaded documents and the question could reasonably be answered "
+    "from those documents. Prefer vectorstore whenever there is any possibility the uploaded documents "
+    "are relevant, even if the topic is also general knowledge.\n\n"
+    "- web_search: only if the answer clearly requires information that would not exist in the uploaded "
+    "documents, such as current news, today's events, live prices, weather, or recent software releases.\n\n"
+    "Return only one word."
+)
 
 
     grade_document_prompt: str = """

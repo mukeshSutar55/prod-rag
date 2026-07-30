@@ -35,3 +35,6 @@ langsmith==0.10.7
 ddgs
 supabase
 streamlit-cookies-controller
+deepeval
+chromadb
+pypdf

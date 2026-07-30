@@ -1,3 +1,4 @@
+import logging
 import os
 import time
 from typing import List, Optional, Dict, Any
@@ -10,6 +11,7 @@ from pinecone import Pinecone, ServerlessSpec
 from app.chat.embeddings import embed_chunks
 from app.chat.ingestion import Chunk, ingest_file
 
+logger = logging.getLogger(__name__)
 
 PINECONE_API_KEY = os.getenv("PINECONE_API_KEY")
 if not PINECONE_API_KEY:
@@ -49,6 +51,13 @@ def _embed_with_retry(batch: List[Chunk]) -> List[List[float]]:
             status = e.response.status_code if e.response is not None else None
             if status in RETRYABLE_STATUS_CODES and attempt < MAX_RETRIES - 1:
                 wait = 2 ** attempt  # 1, 2, 4, 8, 16 seconds
+                logger.warning(
+                    "Embedding request hit status=%s (attempt %d/%d) — "
+                    "backing off %ds. If you see this a lot, the embedding "
+                    "model/tier is rate-limiting you, which is a likely "
+                    "cause of slow ingestion.",
+                    status, attempt + 1, MAX_RETRIES, wait,
+                )
                 time.sleep(wait)
                 continue
             raise
@@ -71,9 +80,15 @@ def store_chunks(
     index = get_pinecone_index(index_name)
     stored_ids: List[str] = []
 
-    for i in range(0, len(chunks), batch_size):
+    total_batches = (len(chunks) + batch_size - 1) // batch_size
+    embed_time_total = 0.0
+    upsert_time_total = 0.0
+    overall_start = time.perf_counter()
+
+    for batch_num, i in enumerate(range(0, len(chunks), batch_size), start=1):
         batch = chunks[i : i + batch_size]
 
+        embed_start = time.perf_counter()
         try:
             vectors_out = _embed_with_retry(batch)
         except Exception as e:
@@ -82,6 +97,8 @@ def store_chunks(
                 f"{len(stored_ids)}/{len(chunks)} chunks were already stored "
                 f"successfully before this failure. Error: {e}"
             ) from e
+        embed_elapsed = time.perf_counter() - embed_start
+        embed_time_total += embed_elapsed
 
         if len(vectors_out) != len(batch):
             raise RuntimeError(
@@ -118,6 +135,7 @@ def store_chunks(
             for j, chunk in enumerate(batch)
         ]
 
+        upsert_start = time.perf_counter()
         try:
             # Pass namespace parameter during upsert
             index.upsert(vectors=vectors, namespace=namespace)
@@ -126,8 +144,24 @@ def store_chunks(
                 f"Pinecone upsert failed for batch {i}-{i + len(batch)} in namespace '{namespace}'. "
                 f"First vector id={vectors[0]['id']} length={len(vectors[0]['values'])}. Error: {e}"
             ) from e
+        upsert_elapsed = time.perf_counter() - upsert_start
+        upsert_time_total += upsert_elapsed
+
+        logger.info(
+            "Batch %d/%d: %d chunks — embed=%.1fs, upsert=%.1fs",
+            batch_num, total_batches, len(batch), embed_elapsed, upsert_elapsed,
+        )
 
         stored_ids.extend(v["id"] for v in vectors)
+
+    logger.info(
+        "store_chunks done: %d chunks in %.1fs total (embed=%.1fs, upsert=%.1fs, other=%.1fs)",
+        len(chunks),
+        time.perf_counter() - overall_start,
+        embed_time_total,
+        upsert_time_total,
+        (time.perf_counter() - overall_start) - embed_time_total - upsert_time_total,
+    )
 
     return {"index": index, "stored_chunk_ids": stored_ids, "namespace": namespace}
 

@@ -8,7 +8,7 @@ from langchain_groq import ChatGroq
 from langchain_core.messages import BaseMessage , HumanMessage
 
 load_dotenv()
-from app.config import Settings
+from app.config import Settings 
 
 settings = Settings()
 
